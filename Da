@@ -1732,7 +1732,8 @@ Dive.cfg={mode='keyboard',nearEnabled=true,nearRange=13,nearTime=0.40,nearSpeed=
     lateralOnly=true, lateralThreshold=0.5, directionLead=0.035, directionKeyboard=true,
     goalLead=0.40,goalConfidence=0.25,goalReach=19,goalMaxHeight=14,
     useRaw=true,rawBlend=0.80,manualWithoutGoal=true,
-    autoJump=true,jumpMinHeight=2.5,jumpLead=0.09,jumpCooldown=0.65,jumpMaxHeight=11}
+    autoJump=true,jumpMinHeight=2.5,jumpLead=0.09,jumpCooldown=0.65,jumpMaxHeight=11,
+    autoRush=true,rushRange=16,rushDiveRange=9,rushControlRadius=4,rushMaxDepth=19,rushMaxSpeed=28,rushUnknownTeam=true}
 Dive.jumpStats={attempts=0,requested=0,airborne=0,lastAt=-math.huge,last='Waiting for high ball'}
 function Dive:note(reason,now,details)
     self.reason=reason
@@ -2145,7 +2146,16 @@ function Dive:dispatch(now,manual,decision)
     local right=S.goal and S.goal.right
     if not right and manual and Workspace.CurrentCamera then right=Workspace.CurrentCamera.CFrame.RightVector end
     local vector,label,side=Vector3.zero,'Neutral',0
-    if self.cfg.directionEnabled then vector,label,side=self:directionPlan(root.Position,decision.point,right,decision.forceSide) end
+    if decision.forwardDive and S.goal then
+        -- Use the goal-relative forward axis and an actual direction toward the ball.
+        -- Do not route this through the lateral-only direction selector.
+        local delta=decision.point and flat(decision.point-root.Position) or Vector3.zero
+        if delta.Magnitude>0.25 and delta.Unit:Dot(S.goal.forward)>0.20 then
+            vector,label,side=delta.Unit,'Forward dive',0
+        else return false end
+    elseif self.cfg.directionEnabled then
+        vector,label,side=self:directionPlan(root.Position,decision.point,right,decision.forceSide)
+    end
     local jump,height,jumpLead=self:jumpPlan(root.Position,decision)
     if jump then jump=self:requestJump(now,hum,height) end
     if vector.Magnitude<0.01 and not jump then return self:fire(now,manual,decision,nil) end
@@ -2307,6 +2317,60 @@ function Dive:inputData(root,ball,p,v,a,hit,threat,depth,now)
         nearHeight=math.abs(predicted.Y-root.Position.Y),nearPoint=predicted,
         closing=closing,speed=actual.Magnitude,goalApproach=-actual:Dot(S.goal.forward),observedVelocity=actual}
 end
+-- Short-range forward challenge. Proximity is a heuristic, not proof of possession.
+-- Use normal locomotion and the existing Q/touch action. Never teleport.
+Dive.rush={status='Waiting',attempts=0,walks=0,lastScan=-math.huge,carrier=nil,lastBall=nil}
+function Dive:rushPlan(now,root,ball,p,raw,depth,threat)
+    local r,c=self.rush,self.cfg
+    local function reject(reason) r.status=reason; return nil end
+    if not c.autoRush or not cfg.autoDive or not cfg.enabled then return reject('Off') end
+    if threat then return reject('Shot prediction has priority') end
+    if not S.goal or not ball or not ball.Parent or ball.Anchored then return reject('No live ball') end
+    if UIS:GetFocusedTextBox() then return reject('Text input') end
+    if not validVector(raw) or flat(raw).Magnitude>c.rushMaxSpeed then return reject('Fast shot: normal save') end
+    local g=S.goal
+    local rel=flat(p-root.Position)
+    local distance=rel.Magnitude
+    local maxDepth=math.min(c.rushMaxDepth,cfg.maxAutoPositionDepth-5)
+    if depth<0 or depth>maxDepth or distance<0.5 or distance>c.rushRange then return reject('Outside challenge range') end
+    if rel.Unit:Dot(g.forward)<0.25 or math.abs(p.Y-root.Position.Y)>3 then return reject('Not a low forward ball') end
+    if math.abs((p-g.center):Dot(g.right))>cfg.width+1 then return reject('Outside goal corridor') end
+    if ballOccluded(root,ball) then return reject('Obstructed') end
+    if now-r.lastScan>=0.06 or r.lastBall~=ball then
+        r.lastScan=now; r.lastBall=ball; r.carrier=nil
+        local best=c.rushControlRadius
+        for _,other in ipairs(Players:GetPlayers()) do
+            if other~=player then
+                local ch=other.Character
+                local part=ch and ch:FindFirstChild('HumanoidRootPart')
+                local h=ch and ch:FindFirstChildOfClass('Humanoid')
+                local known=player.Team~=nil and other.Team~=nil and not player.Neutral and not other.Neutral
+                if part and h and h.Health>0 and ((known and other.Team~=player.Team) or (not known and c.rushUnknownTeam)) then
+                    local gap=(part.Position-p).Magnitude
+                    if gap<=best then best=gap; r.carrier=other end
+                end
+            end
+        end
+    end
+    local carrier=r.carrier
+    local part=carrier and carrier.Character and carrier.Character:FindFirstChild('HumanoidRootPart')
+    if not part or (part.Position-p).Magnitude>c.rushControlRadius then return reject('No nearby potential ball carrier') end
+    if distance<=c.rushDiveRange then
+        if now<self.nextAttempt or now-S.lastDive<cfg.cooldown or self.active then return reject('Dive cooldown') end
+        r.status='Forward Q requested'
+        return {fire=true,forwardDive=true,point=p,time=0.05,reason='Close-range forward challenge'}
+    end
+    local target=p-rel.Unit*math.max(2,c.rushDiveRange-2)
+    local lateral=math.clamp((target-g.center):Dot(g.right),-cfg.width,cfg.width)
+    local forward=math.clamp((target-g.center):Dot(g.forward),cfg.depth,maxDepth)
+    local destination=g.center+g.right*lateral+g.forward*forward
+    r.status='Approaching nearby ball'; r.walks=r.walks+1
+    return {walk=Vector3.new(destination.X,root.Position.Y,destination.Z)}
+end
+function Dive:rushReport()
+    local r=self.rush
+    return string.format('%s | Forward requests: %d',r.status,r.attempts)
+end
 function Dive:tick(now,root,ball,p,v,a,hit,threat,depth)
     if not cfg.autoDive then self:note('Auto Dive off',now); return end
     local data=self:inputData(root,ball,p,v,a,hit,threat,depth,now)
@@ -2332,7 +2396,17 @@ function Dive:tick(now,root,ball,p,v,a,hit,threat,depth)
             speed=data.speed,closing=data.closing,distance=data.nearDistance,eta=data.nearTime,
             confidence=data.confidence,goalDistance=data.goalDistance},self.cfg.history)
     end
-    if decision.fire then self:dispatch(now,false,decision) else self:note(decision.reason,now) end
+    self.rush.walkTarget=nil
+    if decision.fire then
+        self.rush.status='Normal shot save has priority'
+        self:dispatch(now,false,decision)
+    else
+        local rush=self:rushPlan(now,root,ball,p,ball.AssemblyLinearVelocity,depth,threat)
+        if rush and rush.fire then
+            if self:dispatch(now,false,rush) then self.rush.attempts=self.rush.attempts+1 end
+        elseif rush and rush.walk then self.rush.walkTarget=rush.walk
+        else self:note(decision.reason,now) end
+    end
 end
 function Dive:summary()
     local p=self.previous
@@ -3657,6 +3731,7 @@ local function tick(now)
     if Dive.pending or now<S.diveUntil then S.status=Dive.pending and 'Preparing lateral dive' or 'Dive in progress'; return end
     local ball=chooseBall(now,goal.center)
     local targetX=0
+    Dive.rush.walkTarget=nil
     if not ball then
         Dive:note('Ball not found',now)
         S.status='Searching for ball'; P.direction:reset(nil); S.prediction=nil; S.wasThreat=false; X.trajectory={}; if P.ball then clearPredictor() end; recordShot(now,false,nil,root)
@@ -3729,7 +3804,8 @@ local function tick(now)
         if Dive.pending or now<S.diveUntil then return end
     end
     targetX=math.clamp(targetX,-cfg.width,cfg.width)
-    local destination=goal.center+goal.right*targetX+goal.forward*cfg.depth
+    local destination=Dive.rush.walkTarget or (goal.center+goal.right*targetX+goal.forward*cfg.depth)
+    if Dive.rush.walkTarget then S.status='Auto Rush: approaching ball' end
     destination=Vector3.new(destination.X,root.Position.Y,destination.Z)
     moveTo(root,hum,destination,now)
     movementHealth(now,root,destination)
@@ -4077,6 +4153,14 @@ Dive:makeToggle(Dive.controlsSection,'Fallback if input fails','autoFallback')
 Dive:makeToggle(Dive.controlsSection,'Prefer visible touch control','preferTouch')
 Dive:makeToggle(Dive.controlsSection,'Aim native movement before dive','directionEnabled')
 Dive:makeToggle(Dive.controlsSection,'Auto Jump for high balls','autoJump')
+Dive.rushSection=Dive.tab:CreateSection({Name='Auto Rush | Forward Dive'})
+Dive:makeToggle(Dive.rushSection,'Auto Rush GK (forward dive)','autoRush')
+Dive:makeSlider(Dive.rushSection,'Approach distance','rushRange',9,22,1)
+Dive:makeSlider(Dive.rushSection,'Forward dive distance','rushDiveRange',4,12,1)
+Dive:makeSlider(Dive.rushSection,'Maximum depth from goal','rushMaxDepth',10,22,1)
+Dive:makeToggle(Dive.rushSection,'Allow unknown team (proximity only)','rushUnknownTeam')
+Dive.rushSection:CreateTextDisplay({Title='Forward challenge',Content='Normal shot saves take priority. Q is the configured default. Possession is estimated from proximity; game acceptance is unverified.'})
+Dive.rushSection:CreateButton({Name='Rush status',Callback=function() notify('Auto Rush',Dive:rushReport()) end})
 Dive:makeSlider(Dive.controlsSection,'High ball minimum height','jumpMinHeight',1,6,0.5)
 Dive:makeSlider(Dive.controlsSection,'High ball maximum height','jumpMaxHeight',6,15,0.5)
 Dive:makeSlider(Dive.controlsSection,'Jump before dive (ms)','jumpLead',25,180,5,1000)
@@ -4461,7 +4545,7 @@ end)
 log('INFO','Engine V15 initialized: high-ball jump planning and goalkeeper recovery')
 boot.stage='Ready'
 boot.ready=true
-notify('Script Hub','High-ball Auto Jump enabled. Stamina local value is experimental; hitbox is visual.')
+notify('Script Hub','Auto Jump and Auto Rush enabled. Forward Q is experimental; hitbox is visual.')
 
 end
 local function reportError(err)
