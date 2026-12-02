@@ -1734,7 +1734,7 @@ Dive.cfg={mode='keyboard',nearEnabled=true,nearRange=13,nearTime=0.40,nearSpeed=
     useRaw=true,rawBlend=0.80,manualWithoutGoal=true,
     autoJump=true,jumpMinHeight=2.5,jumpLead=0.09,jumpCooldown=0.65,jumpMaxHeight=11,
     autoRush=true,rushRange=16,rushDiveRange=9,rushControlRadius=4,rushMaxDepth=19,rushMaxSpeed=28,rushUnknownTeam=true}
-Dive.jumpStats={attempts=0,requested=0,airborne=0,lastAt=-math.huge,last='Waiting for high ball'}
+Dive.jumpStats={attempts=0,requested=0,airborne=0,confirmed=0,unconfirmed=0,serial=0,held=false,lastAt=-math.huge,last='Waiting for high ball'}
 function Dive:note(reason,now,details)
     self.reason=reason
     if reason~=self.lastReason then
@@ -1748,6 +1748,7 @@ function Dive:note(reason,now,details)
     end
 end
 function Dive:clear()
+    self:releaseJump()
     self.pending=nil; self.aimVector=nil; self.aimUntil=0; self.directionStats.last='Reset'; releaseMovementKeys()
     self:finishObservation('Cancelled by state change')
     self.serial=self.serial+1; self.active=nil; self.previous=nil; self.lastBall=nil
@@ -2104,7 +2105,7 @@ function Dive:prepareDuration(eta)
 end
 function Dive:cancelPending(reason)
     if not self.pending then return end
-    self.pending=nil; self.directionStats.cancelled=self.directionStats.cancelled+1
+    self.pending=nil; self:releaseJump(); self.directionStats.cancelled=self.directionStats.cancelled+1
     self.directionStats.last='Cancelled: '..reason
     releaseMovementKeys(); self.aimVector=nil; self.aimUntil=0
     self:gate(reason,os.clock())
@@ -2121,20 +2122,56 @@ function Dive:jumpPlan(rootPosition,decision)
     end
     return true,h,lead
 end
-function Dive:requestJump(now,hum,height)
-    if not self.cfg.autoJump or not hum or hum.Health<=0 then return false end
+function Dive:releaseJump()
     local j=self.jumpStats
-    if hum.FloorMaterial==Enum.Material.Air then j.airborne=j.airborne+1; j.last='Already airborne'; return false end
+    j.serial=j.serial+1
+    if j.held then sendKey(Enum.KeyCode.Space,false); j.held=false end
+end
+function Dive:requestJump(now,hum,height)
+    if not self.cfg.autoJump or not hum or hum.Health<=0 or UIS:GetFocusedTextBox() then return false end
+    local j=self.jumpStats
+    local root=hum.Parent and hum.Parent:FindFirstChild('HumanoidRootPart')
+    if not root then return false end
+    if hum.FloorMaterial==Enum.Material.Air then j.airborne=j.airborne+1; j.last='Already airborne'; return true end
     if now-j.lastAt<self.cfg.jumpCooldown then j.last='Jump cooldown'; return false end
+    self:releaseJump()
+    local token=j.serial
+    local originY=root.Position.Y
     j.lastAt=now; j.attempts=j.attempts+1
-    local ok,err=pcall(function() hum.Jump=true end)
-    if ok then j.requested=j.requested+1; j.last=string.format('Jump requested | height %.1f',height)
-    else j.last='Jump request error: '..tostring(err); log('ERROR',j.last) end
-    return ok
+    local ok,err=sendKey(Enum.KeyCode.Space,true)
+    local method='Space'
+    if ok then
+        j.held=true
+        task.delay(0.06,function()
+            if j.serial~=token or not j.held then return end
+            local released,message=sendKey(Enum.KeyCode.Space,false)
+            j.held=false
+            if not released then log('ERROR','Space release: '..tostring(message)) end
+        end)
+    else
+        log('ERROR','Space input: '..tostring(err))
+        method='Native fallback'
+        ok,err=pcall(function() hum.Jump=true end)
+    end
+    if not ok then j.last='Jump request error: '..tostring(err); log('ERROR',j.last); return false end
+    j.requested=j.requested+1
+    j.last=string.format('%s requested | height %.1f',method,height)
+    task.spawn(function()
+        for i=1,8 do
+            task.wait(0.035)
+            if not S.alive or j.serial~=token or not root.Parent or player.Character~=hum.Parent then return end
+            local state=hum:GetState()
+            if root.Position.Y-originY>0.3 or root.AssemblyLinearVelocity.Y>2 or state==Enum.HumanoidStateType.Jumping then
+                j.confirmed=j.confirmed+1; j.last=method..' | upward motion / jump state observed'; return
+            end
+        end
+        if j.serial==token then j.unconfirmed=j.unconfirmed+1; j.last=method..' | jump not observed' end
+    end)
+    return true
 end
 function Dive:jumpReport()
     local j=self.jumpStats
-    return string.format('Auto Jump: %s | requests %d/%d | already airborne %d\n%s',tostring(self.cfg.autoJump),j.requested,j.attempts,j.airborne,j.last)
+    return string.format('Auto Jump: %s | requests %d/%d | already airborne %d\nObserved %d | not observed %d\n%s',tostring(self.cfg.autoJump),j.requested,j.attempts,j.airborne,j.confirmed,j.unconfirmed,j.last)
 end
 function Dive:dispatch(now,manual,decision)
     if self.pending then return false end
@@ -4153,6 +4190,12 @@ Dive:makeToggle(Dive.controlsSection,'Fallback if input fails','autoFallback')
 Dive:makeToggle(Dive.controlsSection,'Prefer visible touch control','preferTouch')
 Dive:makeToggle(Dive.controlsSection,'Aim native movement before dive','directionEnabled')
 Dive:makeToggle(Dive.controlsSection,'Auto Jump for high balls','autoJump')
+Dive.controlsSection:CreateButton({Name='Test Space jump',Callback=function()
+    local root,hum=character()
+    if not root then notify('Jump test','No active character'); return end
+    Dive:requestJump(os.clock(),hum,0)
+    task.delay(0.4,function() if S.alive then notify('Jump test',Dive:jumpReport()) end end)
+end})
 Dive.rushSection=Dive.tab:CreateSection({Name='Auto Rush | Forward Dive'})
 Dive:makeToggle(Dive.rushSection,'Auto Rush GK (forward dive)','autoRush')
 Dive:makeSlider(Dive.rushSection,'Approach distance','rushRange',9,22,1)
