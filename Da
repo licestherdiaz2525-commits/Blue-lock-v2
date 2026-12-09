@@ -4,7 +4,7 @@ local boot = {stage='Wait for player', ready=false}
 local function start()
 -- Script Hub | mobile movement and direction verification
 -- Native walking + optional WASD + ball ESP. No teleport or speed changes.
--- LucidUI 0.12.x API; guarded startup. No game-specific server calls or anti-cheat bypass.
+-- Rayfield Gen2 stable; guarded startup and a single native menu. No game-specific server calls or anti-cheat bypass.
 -- Requires a visible replicated physical ball and manual goal calibration.
 -- Test in an authorized environment. Live game compatibility is unverified.
 local Players = game:GetService('Players')
@@ -22,25 +22,100 @@ local env = type(getgenv) == 'function' and getgenv() or _G
 for _,oldKey in ipairs({'__ECLIPSE_GK_V2','__ECLIPSE_GK_V3','__ECLIPSE_GK_V4','__ECLIPSE_GK_V5','__ECLIPSE_GK_V6','__ECLIPSE_GK_V7','__ECLIPSE_GK_V8','__ECLIPSE_GK_V9',KEY}) do
     if type(env[oldKey]) == 'function' then pcall(env[oldKey]) end
 end
-boot.stage = 'Download LucidUI'
-local source = game:HttpGet('https://raw.githubusercontent.com/Kyotaah/lucidui/main/dist/lucidui.lua')
-assert(type(source) == 'string' and #source > 0, 'Empty LucidUI response')
-boot.stage = 'Compile LucidUI'
-assert(type(loadstring) == 'function', 'loadstring unavailable')
-local loader, compileError = loadstring(source)
-assert(type(loader) == 'function', tostring(compileError or 'LucidUI compile failed'))
-boot.stage = 'Initialize LucidUI'
-local UI = loader()
-assert(UI and type(UI.CreateWindow) == 'function', 'LucidUI did not return a window API')
+boot.stage = 'Load Rayfield Gen2'
+local Rayfield = loadstring(game:HttpGet('https://sirius.menu/gen2'))()
+assert(Rayfield and type(Rayfield.CreateWindow)=='function','Rayfield Gen2 unavailable')
+-- Adapter translates the original control declarations into the official Gen2 API.
+-- It creates no ScreenGui and no alternative window. Sections are rendered in
+-- declaration order, even when their controls are registered later in the file.
+local UI = {tabs={},native=nil,cleanup=nil}
+local function makeScope(queue)
+    local scope={}
+    local function add(kind, props)
+        local proxy={value=props.CurrentValue,native=nil}
+        function proxy:Get()
+            if self.native then return self.native.value end
+            return self.value
+        end
+        function proxy:Set(value)
+            self.value=value
+            if self.native then
+                if kind=='text' then self.native:Set(tostring(value))
+                else self.native:Set(value,true) end
+            end
+        end
+        queue[#queue+1]={kind=kind,props=props,proxy=proxy}
+        return proxy
+    end
+    function scope:CreateToggle(p) return add('toggle',p) end
+    function scope:CreateSlider(p) return add('slider',p) end
+    function scope:CreateButton(p) return add('button',p) end
+    function scope:CreateInput(p) return add('input',p) end
+    function scope:CreateTextDisplay(p) return add('text',p) end
+    function scope:CreateSection(p)
+        local children={}
+        queue[#queue+1]={kind='section',props=p,children=children}
+        return makeScope(children)
+    end
+    return scope
+end
+function UI:CreateWindow(p)
+    assert(not self.native,'Only one Rayfield window is allowed')
+    self.native=Rayfield:CreateWindow({name=p.Name,subtitle='Blue Lock Rivals | GK V16.2',sidebarLayout=true,theme='amethyst'})
+    assert(self.native,'Rayfield Gen2 returned no window')
+    boot.cleanup=function() if self.native and not self.native.unloaded then self.native:Unload() end end
+    local wrapper={}
+    function wrapper:CreateTab(p)
+        local t={props=p,queue={}}
+        UI.tabs[#UI.tabs+1]=t
+        return makeScope(t.queue)
+    end
+    return wrapper
+end
+function UI:Notify(p)
+    if self.native and not self.native.unloaded then
+        self.native:Notify({title=p.Title,content=p.Message,duration=p.Duration or 4})
+    end
+end
+function UI:OnCleanup(fn) self.cleanup=fn end
+function UI:Flush()
+    local function render(tab,queue)
+        for _,entry in ipairs(queue) do
+            local p,kind=entry.props,entry.kind
+            if kind=='section' then
+                tab:CreateSection({name=p.Name})
+                render(tab,entry.children)
+            else
+                local h=entry.proxy
+                if kind=='text' then
+                    h.native=tab:CreateText({name=p.Title,text=tostring(h.value or p.Content or '')})
+                else
+                    local opts={name=p.Name,flag=p.Flag,forgetState=true,callback=p.Callback}
+                    if kind=='toggle' then opts.value=h.value==true; h.native=tab:CreateToggle(opts)
+                    elseif kind=='slider' then opts.range=p.Range; opts.increment=p.Increment; opts.value=h.value; h.native=tab:CreateSlider(opts)
+                    elseif kind=='input' then opts.placeholder=p.Placeholder; opts.value=tostring(h.value or ''); h.native=tab:CreateInput(opts)
+                    elseif kind=='button' then h.native=tab:CreateButton({name=p.Name,callback=p.Callback}) end
+                end
+                assert(h.native,'Gen2 could not create '..tostring(p.Name or p.Title))
+            end
+        end
+    end
+    for _,t in ipairs(self.tabs) do
+        local tab=self.native:CreateTab({name=t.props.Name})
+        assert(tab,'Gen2 tab unavailable: '..tostring(t.props.Name))
+        render(tab,t.queue)
+    end
+    self.tabs={}
+end
 boot.stage = 'Initialize engine'
 local cfg = {
     enabled = false, predict = true, centerIdle = true, exact = false,
-    name = 'Football', interval = 0.015, horizon = 1.6, width = 18,
+    name = 'Football', interval = 0.008, horizon = 1.8, width = 18,
     height = 12, depth = 2, maxDepth = 100, minSpeed = 8,
     deadzone = 1.0, smooth = 0.60, latency = 0.09,
     ballESP = true, espDistance = true, keyboardMove = false,
     slowRadius = 3, diveHold = 0.12,
-    autoDive = true, diveTime = 0.50, diveRange = 19,
+    autoDive = true, diveTime = 0.20, diveRange = 19,
     cooldown = 0.65, diveKey = 'Q', resume = false,
     acceleration = true, autoRecover = true, maxErrors = 5,
     autoRole = true, preferredTeam = 'any', roleInput = 'mouse', roleScanInterval = 1.0,
@@ -61,7 +136,7 @@ local cfg = {
     trackAnchoredBall = true, allowPartialBallName = true, allowInvisibleBall = false,
     maxBallSize = 12, minBallSize = 0.15, minBallRoundness = 0.35,
     ballSearchRadius = 500, ballRetentionBonus = 18, ballSwitchMargin = 9,
-    minCandidateScore = 40, ballReselectInterval = 0.4, scanGoalPosts = true,
+    minCandidateScore = 40, ballReselectInterval = 0.2, scanGoalPosts = true,
     minGoalWidth = 8, maxGoalWidth = 85, recheckOnTeamChange = true,
     precisionArrival = true, expectedDeceleration = 40, reverseDelay = 0.05,
     reverseStrength = 0.85,
@@ -1733,8 +1808,8 @@ Dive.cfg={mode='keyboard',nearEnabled=true,nearRange=13,nearTime=0.40,nearSpeed=
     goalLead=0.40,goalConfidence=0.25,goalReach=19,goalMaxHeight=14,
     useRaw=true,rawBlend=0.80,manualWithoutGoal=true,
     autoJump=true,jumpMinHeight=2.5,jumpLead=0.09,jumpCooldown=0.65,jumpMaxHeight=11,
-    autoRush=true,rushRange=16,rushDiveRange=9,rushControlRadius=4,rushMaxDepth=19,rushMaxSpeed=28,rushUnknownTeam=true}
-Dive.jumpStats={attempts=0,requested=0,airborne=0,confirmed=0,unconfirmed=0,serial=0,held=false,lastAt=-math.huge,last='Waiting for high ball'}
+    patientMode=true, stableTime=0.045, urgentTime=0.13, targetTolerance=1.5}
+Dive.jumpStats={attempts=0,requested=0,airborne=0,lastAt=-math.huge,last='Waiting for high ball'}
 function Dive:note(reason,now,details)
     self.reason=reason
     if reason~=self.lastReason then
@@ -1748,8 +1823,7 @@ function Dive:note(reason,now,details)
     end
 end
 function Dive:clear()
-    self:releaseJump()
-    self.pending=nil; self.aimVector=nil; self.aimUntil=0; self.directionStats.last='Reset'; releaseMovementKeys()
+    self.patient=nil; self.pending=nil; self.aimVector=nil; self.aimUntil=0; self.directionStats.last='Reset'; releaseMovementKeys()
     self:finishObservation('Cancelled by state change')
     self.serial=self.serial+1; self.active=nil; self.previous=nil; self.lastBall=nil
     self.state='Ready'; self.reason='Reset'; self.lastReason=''; self.nextAttempt=0
@@ -2105,7 +2179,7 @@ function Dive:prepareDuration(eta)
 end
 function Dive:cancelPending(reason)
     if not self.pending then return end
-    self.pending=nil; self:releaseJump(); self.directionStats.cancelled=self.directionStats.cancelled+1
+    self.pending=nil; self.directionStats.cancelled=self.directionStats.cancelled+1
     self.directionStats.last='Cancelled: '..reason
     releaseMovementKeys(); self.aimVector=nil; self.aimUntil=0
     self:gate(reason,os.clock())
@@ -2122,56 +2196,20 @@ function Dive:jumpPlan(rootPosition,decision)
     end
     return true,h,lead
 end
-function Dive:releaseJump()
-    local j=self.jumpStats
-    j.serial=j.serial+1
-    if j.held then sendKey(Enum.KeyCode.Space,false); j.held=false end
-end
 function Dive:requestJump(now,hum,height)
-    if not self.cfg.autoJump or not hum or hum.Health<=0 or UIS:GetFocusedTextBox() then return false end
+    if not self.cfg.autoJump or not hum or hum.Health<=0 then return false end
     local j=self.jumpStats
-    local root=hum.Parent and hum.Parent:FindFirstChild('HumanoidRootPart')
-    if not root then return false end
-    if hum.FloorMaterial==Enum.Material.Air then j.airborne=j.airborne+1; j.last='Already airborne'; return true end
+    if hum.FloorMaterial==Enum.Material.Air then j.airborne=j.airborne+1; j.last='Already airborne'; return false end
     if now-j.lastAt<self.cfg.jumpCooldown then j.last='Jump cooldown'; return false end
-    self:releaseJump()
-    local token=j.serial
-    local originY=root.Position.Y
     j.lastAt=now; j.attempts=j.attempts+1
-    local ok,err=sendKey(Enum.KeyCode.Space,true)
-    local method='Space'
-    if ok then
-        j.held=true
-        task.delay(0.06,function()
-            if j.serial~=token or not j.held then return end
-            local released,message=sendKey(Enum.KeyCode.Space,false)
-            j.held=false
-            if not released then log('ERROR','Space release: '..tostring(message)) end
-        end)
-    else
-        log('ERROR','Space input: '..tostring(err))
-        method='Native fallback'
-        ok,err=pcall(function() hum.Jump=true end)
-    end
-    if not ok then j.last='Jump request error: '..tostring(err); log('ERROR',j.last); return false end
-    j.requested=j.requested+1
-    j.last=string.format('%s requested | height %.1f',method,height)
-    task.spawn(function()
-        for i=1,8 do
-            task.wait(0.035)
-            if not S.alive or j.serial~=token or not root.Parent or player.Character~=hum.Parent then return end
-            local state=hum:GetState()
-            if root.Position.Y-originY>0.3 or root.AssemblyLinearVelocity.Y>2 or state==Enum.HumanoidStateType.Jumping then
-                j.confirmed=j.confirmed+1; j.last=method..' | upward motion / jump state observed'; return
-            end
-        end
-        if j.serial==token then j.unconfirmed=j.unconfirmed+1; j.last=method..' | jump not observed' end
-    end)
-    return true
+    local ok,err=pcall(function() hum.Jump=true end)
+    if ok then j.requested=j.requested+1; j.last=string.format('Jump requested | height %.1f',height)
+    else j.last='Jump request error: '..tostring(err); log('ERROR',j.last) end
+    return ok
 end
 function Dive:jumpReport()
     local j=self.jumpStats
-    return string.format('Auto Jump: %s | requests %d/%d | already airborne %d\nObserved %d | not observed %d\n%s',tostring(self.cfg.autoJump),j.requested,j.attempts,j.airborne,j.confirmed,j.unconfirmed,j.last)
+    return string.format('Auto Jump: %s | requests %d/%d | already airborne %d\n%s',tostring(self.cfg.autoJump),j.requested,j.attempts,j.airborne,j.last)
 end
 function Dive:dispatch(now,manual,decision)
     if self.pending then return false end
@@ -2183,18 +2221,9 @@ function Dive:dispatch(now,manual,decision)
     local right=S.goal and S.goal.right
     if not right and manual and Workspace.CurrentCamera then right=Workspace.CurrentCamera.CFrame.RightVector end
     local vector,label,side=Vector3.zero,'Neutral',0
-    if decision.forwardDive and S.goal then
-        -- Use the goal-relative forward axis and an actual direction toward the ball.
-        -- Do not route this through the lateral-only direction selector.
-        local delta=decision.point and flat(decision.point-root.Position) or Vector3.zero
-        if delta.Magnitude>0.25 and delta.Unit:Dot(S.goal.forward)>0.20 then
-            vector,label,side=delta.Unit,'Forward dive',0
-        else return false end
-    elseif self.cfg.directionEnabled then
-        vector,label,side=self:directionPlan(root.Position,decision.point,right,decision.forceSide)
-    end
+    if self.cfg.directionEnabled then vector,label,side=self:directionPlan(root.Position,decision.point,right,decision.forceSide) end
     local jump,height,jumpLead=self:jumpPlan(root.Position,decision)
-    if jump then jump=self:requestJump(now,hum,height) end
+    if jump and (manual or not self.cfg.patientMode) then jump=self:requestJump(now,hum,height) end
     if vector.Magnitude<0.01 and not jump then return self:fire(now,manual,decision,nil) end
     releaseMovementKeys(); releaseDive(); releasePointer()
     local lead=math.max(self:prepareDuration(decision.time),jump and jumpLead or 0)
@@ -2220,6 +2249,13 @@ function Dive:advancePending(now,root,hum)
         self:cancelPending('Direction conditions changed'); return false
     end
     if now-p.started>0.35 then self:cancelPending('Direction preparation timed out'); return false end
+    if not p.manual and self.cfg.patientMode then
+        local stamp=p.decision.observedAt
+        if not stamp or now-stamp>0.09 or not p.ball or not p.ball:IsDescendantOf(Workspace) or p.ball.Anchored then
+            self:cancelPending('Stale interception'); return false
+        end
+        if now-stamp>p.decision.time+0.015 then self:cancelPending('Interception already passed'); return false end
+    end
     self:driveDirection(hum,p.vector); p.frames=p.frames+1
     if now>=p.readyAt and p.frames>=1 then
         local observed=hum.MoveDirection
@@ -2232,6 +2268,10 @@ function Dive:advancePending(now,root,hum)
         if p.vector.Magnitude>0.01 and alignment<0.45 and velocity<0.5 and now<p.maxWait then
             self.directionStats.last=string.format('%s | waiting for direction (%.2f)',p.label,alignment)
             return true
+        end
+        if not p.manual and self.cfg.patientMode then
+            local jump,height=self:jumpPlan(root.Position,p.decision)
+            if jump then self:requestJump(now,hum,height) end
         end
         self.pending=nil
         self.directionStats.fired=self.directionStats.fired+1
@@ -2354,59 +2394,44 @@ function Dive:inputData(root,ball,p,v,a,hit,threat,depth,now)
         nearHeight=math.abs(predicted.Y-root.Position.Y),nearPoint=predicted,
         closing=closing,speed=actual.Magnitude,goalApproach=-actual:Dot(S.goal.forward),observedVelocity=actual}
 end
--- Short-range forward challenge. Proximity is a heuristic, not proof of possession.
--- Use normal locomotion and the existing Q/touch action. Never teleport.
-Dive.rush={status='Waiting',attempts=0,walks=0,lastScan=-math.huge,carrier=nil,lastBall=nil}
-function Dive:rushPlan(now,root,ball,p,raw,depth,threat)
-    local r,c=self.rush,self.cfg
-    local function reject(reason) r.status=reason; return nil end
-    if not c.autoRush or not cfg.autoDive or not cfg.enabled then return reject('Off') end
-    if threat then return reject('Shot prediction has priority') end
-    if not S.goal or not ball or not ball.Parent or ball.Anchored then return reject('No live ball') end
-    if UIS:GetFocusedTextBox() then return reject('Text input') end
-    if not validVector(raw) or flat(raw).Magnitude>c.rushMaxSpeed then return reject('Fast shot: normal save') end
-    local g=S.goal
-    local rel=flat(p-root.Position)
-    local distance=rel.Magnitude
-    local maxDepth=math.min(c.rushMaxDepth,cfg.maxAutoPositionDepth-5)
-    if depth<0 or depth>maxDepth or distance<0.5 or distance>c.rushRange then return reject('Outside challenge range') end
-    if rel.Unit:Dot(g.forward)<0.25 or math.abs(p.Y-root.Position.Y)>3 then return reject('Not a low forward ball') end
-    if math.abs((p-g.center):Dot(g.right))>cfg.width+1 then return reject('Outside goal corridor') end
-    if ballOccluded(root,ball) then return reject('Obstructed') end
-    if now-r.lastScan>=0.06 or r.lastBall~=ball then
-        r.lastScan=now; r.lastBall=ball; r.carrier=nil
-        local best=c.rushControlRadius
-        for _,other in ipairs(Players:GetPlayers()) do
-            if other~=player then
-                local ch=other.Character
-                local part=ch and ch:FindFirstChild('HumanoidRootPart')
-                local h=ch and ch:FindFirstChildOfClass('Humanoid')
-                local known=player.Team~=nil and other.Team~=nil and not player.Neutral and not other.Neutral
-                if part and h and h.Health>0 and ((known and other.Team~=player.Team) or (not known and c.rushUnknownTeam)) then
-                    local gap=(part.Position-p).Magnitude
-                    if gap<=best then best=gap; r.carrier=other end
-                end
-            end
-        end
-    end
-    local carrier=r.carrier
-    local part=carrier and carrier.Character and carrier.Character:FindFirstChild('HumanoidRootPart')
-    if not part or (part.Position-p).Magnitude>c.rushControlRadius then return reject('No nearby potential ball carrier') end
-    if distance<=c.rushDiveRange then
-        if now<self.nextAttempt or now-S.lastDive<cfg.cooldown or self.active then return reject('Dive cooldown') end
-        r.status='Forward Q requested'
-        return {fire=true,forwardDive=true,point=p,time=0.05,reason='Close-range forward challenge'}
-    end
-    local target=p-rel.Unit*math.max(2,c.rushDiveRange-2)
-    local lateral=math.clamp((target-g.center):Dot(g.right),-cfg.width,cfg.width)
-    local forward=math.clamp((target-g.center):Dot(g.forward),cfg.depth,maxDepth)
-    local destination=g.center+g.right*lateral+g.forward*forward
-    r.status='Approaching nearby ball'; r.walks=r.walks+1
-    return {walk=Vector3.new(destination.X,root.Position.Y,destination.Z)}
+-- Pure timing gate, separate from the input controller.
+function Dive:patientGate(eta,stable,confidence,lead,urgent,minStable,minConfidence)
+    if not finite(eta) or eta<0 or eta>lead then return false end
+    if confidence<minConfidence then return false end
+    return eta<=urgent or stable>=minStable
 end
-function Dive:rushReport()
-    local r=self.rush
-    return string.format('%s | Forward requests: %d',r.status,r.attempts)
+function Dive:patientDecision(now,root,ball,data,hit)
+    local function reject(reason)
+        self.patient=nil
+        self:cancelPending(reason)
+        return {fire=false,reason=reason}
+    end
+    if not data.enabled or not data.autoDive or data.blocked or ball.Anchored or not hit or not S.goal or data.goalApproach<=0 then
+        return reject('Waiting for confirmed incoming shot')
+    end
+    if math.abs(hit.x)>cfg.width or hit.y< -1 or hit.y>cfg.height then return reject('Projected shot outside goal') end
+    local forecast=P.direction and P.direction.forecast
+    local aim=forecast and forecast.save or hit
+    if not aim or not aim.point or not validVector(aim.point) or not finite(aim.time) or aim.time<=0 then return reject('No current interception') end
+    local delta=aim.point-root.Position
+    if flat(delta).Magnitude>cfg.diveRange or delta.Y>self.cfg.goalMaxHeight or delta.Y< -5 then return reject('Interception outside reach') end
+    local old=self.patient
+    local x=(aim.point-S.goal.center):Dot(S.goal.right)
+    local y=aim.point.Y
+    local previousAt=old and old.at or now
+    if not old or old.ball~=ball or old.goal~=S.goal or now-previousAt>0.12 or math.abs(old.x-x)>self.cfg.targetTolerance or math.abs(old.y-y)>self.cfg.targetTolerance then
+        old={ball=ball,goal=S.goal,since=now,anchorX=x,anchorY=y}
+    elseif math.abs(old.anchorX-x)>self.cfg.targetTolerance or math.abs(old.anchorY-y)>self.cfg.targetTolerance then
+        old.since=now; old.anchorX=x; old.anchorY=y
+    end
+    old.at=now; old.x=x; old.y=y; self.patient=old
+    local lead=math.clamp(cfg.diveTime+cfg.latency,0.10,0.45)
+    local urgent=math.min(lead,self.cfg.urgentTime+cfg.latency*0.5)
+    if not self:patientGate(aim.time,now-old.since,data.confidence,lead,urgent,self.cfg.stableTime,cfg.minDiveConfidence) then
+        self:cancelPending('Waiting for timing or stable aim')
+        return {fire=false,reason='Patient tracking: waiting for timing or stable aim'}
+    end
+    return {fire=true,reason='Confirmed interception',point=aim.point,time=aim.time,observedAt=now}
 end
 function Dive:tick(now,root,ball,p,v,a,hit,threat,depth)
     if not cfg.autoDive then self:note('Auto Dive off',now); return end
@@ -2427,23 +2452,25 @@ function Dive:tick(now,root,ball,p,v,a,hit,threat,depth)
             decision.point=h.point; decision.time=h.time
         end
     end
+    if self.cfg.patientMode then decision=self:patientDecision(now,root,ball,data,hit) end
     self.previous=data
     if self.cfg.debug then
         pushLimited(self.samples,{time=now,reason=decision.reason,fire=decision.fire,
             speed=data.speed,closing=data.closing,distance=data.nearDistance,eta=data.nearTime,
             confidence=data.confidence,goalDistance=data.goalDistance},self.cfg.history)
     end
-    self.rush.walkTarget=nil
     if decision.fire then
-        self.rush.status='Normal shot save has priority'
-        self:dispatch(now,false,decision)
-    else
-        local rush=self:rushPlan(now,root,ball,p,ball.AssemblyLinearVelocity,depth,threat)
-        if rush and rush.fire then
-            if self:dispatch(now,false,rush) then self.rush.attempts=self.rush.attempts+1 end
-        elseif rush and rush.walk then self.rush.walkTarget=rush.walk
-        else self:note(decision.reason,now) end
-    end
+        if self.pending and not self.pending.manual and self.cfg.patientMode then
+            local pending=self.pending
+            local vector,label,side=self:directionPlan(root.Position,decision.point,S.goal.right,nil)
+            if not self.cfg.directionEnabled then vector=Vector3.zero; label='Neutral'; side=0 end
+            if (pending.vector-vector).Magnitude>0.5 then
+                pending.frames=0; pending.readyAt=now+math.min(self:prepareDuration(decision.time),0.035)
+                pending.maxWait=math.max(pending.readyAt,now+0.055)
+            end
+            pending.vector=vector; pending.label=label; pending.side=side; pending.decision=decision
+        else self:dispatch(now,false,decision) end
+    else self:note(decision.reason,now) end
 end
 function Dive:summary()
     local p=self.previous
@@ -3765,12 +3792,12 @@ local function tick(now)
     if math.abs(rel:Dot(goal.right))>cfg.width+12 or math.abs(rel:Dot(goal.forward))>cfg.maxAutoPositionDepth then
         MenuState:suspend('Outside goal area'); S.status='Outside goal area'; stopMove(); releaseDive(); return
     end
-    if Dive.pending or now<S.diveUntil then S.status=Dive.pending and 'Preparing lateral dive' or 'Dive in progress'; return end
+    if now<S.diveUntil then S.status='Dive in progress'; return end
+    if Dive.pending and (Dive.pending.manual or not Dive.cfg.patientMode) then S.status='Preparing lateral dive'; return end
     local ball=chooseBall(now,goal.center)
     local targetX=0
-    Dive.rush.walkTarget=nil
     if not ball then
-        Dive:note('Ball not found',now)
+        Dive:note('Ball not found',now); Dive.patient=nil; Dive:cancelPending('Ball lost before dive')
         S.status='Searching for ball'; P.direction:reset(nil); S.prediction=nil; S.wasThreat=false; X.trajectory={}; if P.ball then clearPredictor() end; recordShot(now,false,nil,root)
         if not cfg.centerIdle then stopMove(); return end
     else
@@ -3787,6 +3814,7 @@ local function tick(now)
             if new.Magnitude>=35 and (old.Magnitude<8 or (new-old).Magnitude>=math.max(28,old.Magnitude*0.65)) then changed=true end
         end
         if changed then
+            S.lastTarget=nil; Dive.patient=nil; Dive:cancelPending('New shot; recalculating')
             S.history={}; clearPredictor(); P.direction:reset(ball); S.prediction=nil; S.wasThreat=false
             shot.resets=(shot.resets or 0)+1
         end
@@ -3841,16 +3869,15 @@ local function tick(now)
         if Dive.pending or now<S.diveUntil then return end
     end
     targetX=math.clamp(targetX,-cfg.width,cfg.width)
-    local destination=Dive.rush.walkTarget or (goal.center+goal.right*targetX+goal.forward*cfg.depth)
-    if Dive.rush.walkTarget then S.status='Auto Rush: approaching ball' end
+    local destination=goal.center+goal.right*targetX+goal.forward*cfg.depth
     destination=Vector3.new(destination.X,root.Position.Y,destination.Z)
     moveTo(root,hum,destination,now)
     movementHealth(now,root,destination)
     recordMovementTrace(now,root)
 end
 boot.stage = 'Create main window'
-local Window=UI:CreateWindow({Name='Script Hub',Theme='Nebula',IntroEnabled=false,CheckForUpdates=false})
-assert(Window, 'LucidUI returned no window; close the previous instance and restart Roblox')
+local Window=UI:CreateWindow({Name='Script Hub'})
+assert(Window, 'Rayfield Gen2 returned no window')
 boot.stage = 'Create menu controls'
 local A=Window:CreateTab({Name='Goalkeeper',Icon='shield'})
 local B=Window:CreateTab({Name='Calibration',Icon='settings'})
@@ -3926,7 +3953,7 @@ MenuState:attach('autoGK',toggle,function() return MenuState.requested end)
 toggleOption(control,'Predict goal crossing','predict')
 toggleOption(control,'Return to center','centerIdle')
 toggleOption(control,'Estimate acceleration','acceleration')
-slider(tune,'Update interval (ms)','interval',15,200,5,1000)
+slider(tune,'Update interval (ms)','interval',8,200,1,1000)
 slider(tune,'Prediction horizon (ms)','horizon',200,2000,50,1000)
 local keyboardToggle=tune:CreateToggle({Name='Keyboard movement (desktop only)',Flag='E7_keyboardMove',CurrentValue=cfg.keyboardMove,Callback=function(v)
     MenuState:callback('keyboardMove',v,function(value) releaseMovementKeys(); S.moveVector=Vector3.zero; cfg.keyboardMove=value; MenuState.keyboardFailed=false end)
@@ -4002,7 +4029,7 @@ recovery:CreateButton({Name='Run prediction self-tests',Callback=function()
     cfg.minSpeed=saved
     log('INFO',string.format('Prediction tests: %d/%d',passed,#tests)); notify('Self-test',string.format('%d/%d passed',passed,#tests))
 end})
--- All new controls use the same LucidUI API as the previous version.
+-- Controls use the Rayfield Gen2 compatibility adapter.
 toggleOption(roles,'Auto select GK when available','autoRole')
 roles:CreateInput({Name='Preferred team: any / home / away / blue / red',Placeholder='any',CurrentValue=cfg.preferredTeam,Callback=function(v)
     local value=normalizedWords(v)
@@ -4190,20 +4217,8 @@ Dive:makeToggle(Dive.controlsSection,'Fallback if input fails','autoFallback')
 Dive:makeToggle(Dive.controlsSection,'Prefer visible touch control','preferTouch')
 Dive:makeToggle(Dive.controlsSection,'Aim native movement before dive','directionEnabled')
 Dive:makeToggle(Dive.controlsSection,'Auto Jump for high balls','autoJump')
-Dive.controlsSection:CreateButton({Name='Test Space jump',Callback=function()
-    local root,hum=character()
-    if not root then notify('Jump test','No active character'); return end
-    Dive:requestJump(os.clock(),hum,0)
-    task.delay(0.4,function() if S.alive then notify('Jump test',Dive:jumpReport()) end end)
-end})
-Dive.rushSection=Dive.tab:CreateSection({Name='Auto Rush | Forward Dive'})
-Dive:makeToggle(Dive.rushSection,'Auto Rush GK (forward dive)','autoRush')
-Dive:makeSlider(Dive.rushSection,'Approach distance','rushRange',9,22,1)
-Dive:makeSlider(Dive.rushSection,'Forward dive distance','rushDiveRange',4,12,1)
-Dive:makeSlider(Dive.rushSection,'Maximum depth from goal','rushMaxDepth',10,22,1)
-Dive:makeToggle(Dive.rushSection,'Allow unknown team (proximity only)','rushUnknownTeam')
-Dive.rushSection:CreateTextDisplay({Title='Forward challenge',Content='Normal shot saves take priority. Q is the configured default. Possession is estimated from proximity; game acceptance is unverified.'})
-Dive.rushSection:CreateButton({Name='Rush status',Callback=function() notify('Auto Rush',Dive:rushReport()) end})
+Dive:makeToggle(Dive.controlsSection,'Patient precision timing','patientMode')
+Dive:makeSlider(Dive.controlsSection,'Aim stability (ms)','stableTime',15,150,5,1000)
 Dive:makeSlider(Dive.controlsSection,'High ball minimum height','jumpMinHeight',1,6,0.5)
 Dive:makeSlider(Dive.controlsSection,'High ball maximum height','jumpMaxHeight',6,15,0.5)
 Dive:makeSlider(Dive.controlsSection,'Jump before dive (ms)','jumpLead',25,180,5,1000)
@@ -4488,25 +4503,185 @@ do
     end)
     bind(player.CharacterRemoving,function() state.current=nil; state.maximum=nil; state.lastScan=-math.huge end)
 end
+-- V16.2: experimental post-save distribution and reversible local ball size.
+-- Actual recipient selection and server collision acceptance are not verified.
+local Distribution={enabled=false,expand=false,scale=1.5,passDelay=0.18,
+    status='Off',hitStatus='Off',lastCheck=-math.huge,possessedAt=nil,
+    attempted=false,original=nil,displayAt=0,passCount=0}
+do
+    local F=Distribution
+    local section=A:CreateSection({Name='GK distribution | Experimental'})
+    local visualSection=V:CreateSection({Name='Ball Hitbox Expander | Local only'})
+    local passDisplay=section:CreateTextDisplay({Title='Auto Pass status',Content='Off'})
+    local hitDisplay=visualSection:CreateTextDisplay({Title='Local hitbox status',Content='Off'})
+    local function ownerMatches(value)
+        return value==player or value==player.Character or value==player.UserId or value==player.Name or value==tostring(player.UserId)
+    end
+    local function explicitPossession(ball)
+        -- Proximity alone is never possession. Only explicit metadata or an
+        -- ObjectValue pointing at this player/character is accepted.
+        local function read(obj,own)
+            if not obj then return false end
+            for k,v in pairs(obj:GetAttributes()) do
+                local n=trim(k)
+                if own and (n=='hasball' or n=='holdingball' or n=='inpossession') and v==true then return true end
+                if not own and (n=='owner' or n=='ballowner' or n=='possessor' or n=='owneruserid' or n=='holder') and ownerMatches(v) then return true end
+            end
+            for _,child in ipairs(obj:GetChildren()) do
+                local n=trim(child.Name)
+                if own and child:IsA('BoolValue') and (n=='hasball' or n=='holdingball' or n=='inpossession') and child.Value then return true end
+                if not own and child:IsA('ObjectValue') and (n=='owner' or n=='ballowner' or n=='possessor' or n=='holder') and ownerMatches(child.Value) then return true end
+            end
+            return false
+        end
+        return read(player,true) or read(player.Character,true) or read(ball,false) or (ball and ball.Parent and ball.Parent~=Workspace and read(ball.Parent,false)) or false
+    end
+    local function findPass()
+        local pg=player:FindFirstChildOfClass('PlayerGui'); if not pg then return nil end
+        local found,seen={},{}
+        for _,obj in ipairs(pg:GetDescendants()) do
+            if obj:IsA('GuiObject') and guiShown(obj) then
+                local t,n=trim(guiText(obj)),trim(obj.Name)
+                if t=='pase' or t=='pass' or n=='pase' or n=='pass' or n=='passbutton' then
+                    local b=closestButton(obj)
+                    if b and not seen[b] and guiShown(b) and not roleUnavailable(b) then
+                        local path=b:GetFullName():lower()
+                        if not path:find('rayfield',1,true) and not path:find('script hub',1,true) then
+                            seen[b]=true; found[#found+1]=b
+                        end
+                    end
+                end
+            end
+        end
+        return #found==1 and found[1] or nil
+    end
+    local function safeTeammate(root)
+        if not player.Team or player.Neutral then return nil end
+        local camera=Workspace.CurrentCamera; if not camera then return nil end
+        local facing=flat(root.CFrame.LookVector); local view=flat(camera.CFrame.LookVector)
+        if facing.Magnitude<0.01 or view.Magnitude<0.01 then return nil end
+        local others=Players:GetPlayers(); local candidates,opponents={},{}
+        for _,p in ipairs(others) do
+            if p~=player and not p.Neutral and p.Team and p.Character then
+                local r=p.Character:FindFirstChild('HumanoidRootPart'); local h=p.Character:FindFirstChildOfClass('Humanoid')
+                if r and h and h.Health>0 then
+                    if p.Team==player.Team then candidates[#candidates+1]={p=p,r=r}
+                    else opponents[#opponents+1]=r end
+                end
+            end
+        end
+        local best,bestScore=nil,-math.huge
+        for _,c in ipairs(candidates) do
+            local delta=flat(c.r.Position-root.Position); local d=delta.Magnitude
+            if d>=8 and d<=100 and delta.Unit:Dot(facing.Unit)>=0.90 and delta.Unit:Dot(view.Unit)>=0.90 then
+                local clearance=100
+                for _,r in ipairs(opponents) do
+                    local offset=flat(r.Position-root.Position)
+                    local t=math.clamp(offset:Dot(delta)/(d*d),0,1)
+                    clearance=math.min(clearance,(offset-delta*t).Magnitude)
+                end
+                local score=clearance-d*0.15
+                if clearance>=7 and score>bestScore then best,bestScore=c,score end
+            end
+        end
+        return best
+    end
+    function F:restore()
+        local old=self.original; self.original=nil
+        if old and old.ball and old.ball.Parent then
+            pcall(function() if old.ball.Size==old.applied then old.ball.Size=old.size end end)
+        end
+    end
+    function F:hitboxTick(ball)
+        if not self.expand or MenuState.emergency or MenuState.fault or not cfg.enabled or not ball or not ball.Parent or ball.Anchored then
+            self:restore(); self.hitStatus=self.expand and 'Waiting for active physical ball' or 'Off'; return
+        end
+        if self.original and self.original.ball~=ball then self:restore() end
+        local old=self.original
+        if old and ball.Size~=old.applied then
+            -- Another system changed the size; do not fight it or restore stale size.
+            self.original=nil; self.expand=false; self.hitStatus='Disabled: external size change'; return
+        end
+        if not old then
+            local base=ball.Size; local largest=math.max(base.X,base.Y,base.Z)
+            if largest<0.15 or largest>cfg.maxBallSize then self.hitStatus='Invalid ball size'; return end
+            old={ball=ball,size=base,applied=base}; self.original=old
+        end
+        local maxAxis=math.max(old.size.X,old.size.Y,old.size.Z)
+        local scale=math.min(self.scale,cfg.maxBallSize/maxAxis)
+        local wanted=old.size*math.max(1,scale)
+        if old.applied~=wanted then
+            local ok,err=pcall(function() ball.Size=wanted end)
+            if not ok then self:restore(); self.expand=false; self.hitStatus='Size write failed: '..tostring(err); return end
+            old.applied=wanted
+        end
+        self.hitStatus=string.format('Local %.2fx | server acceptance unknown',scale)
+    end
+    function F:step(now)
+        if now-self.lastCheck<0.08 then return end
+        self.lastCheck=now
+        local root=character(); local ball=S.ball
+        self:hitboxTick(ball)
+        local allowed=self.enabled and cfg.enabled and not MenuState.emergency and not MenuState.fault and root and readRoleAttribute()~=false and not UIS:GetFocusedTextBox()
+        local has=allowed and explicitPossession(ball)
+        if not has then self.possessedAt=nil; self.attempted=false; self.status=self.enabled and 'Waiting for explicit possession' or 'Off'
+        elseif self.attempted then self.status='Pass attempted; waiting for possession to end'
+        elseif Dive.pending or now<S.diveUntil then self.status='Waiting for dive to finish'
+        else
+            self.possessedAt=self.possessedAt or now
+            if now-self.possessedAt<self.passDelay then self.status='Confirming possession'
+            else
+                local teammate=safeTeammate(root)
+                if not teammate then self.status='No clear aligned teammate; holding ball'
+                else
+                    local button=findPass()
+                    if not button then self.status='No unique visible Pass button'
+                    else
+                        self.attempted=true
+                        local previous=cfg.roleInput; cfg.roleInput=UIS.TouchEnabled and 'touch' or 'mouse'
+                        local ok,sent,why=pcall(roleClick,{button=button}); cfg.roleInput=previous
+                        if not ok then releasePointer() end
+                        if ok and sent then self.passCount=self.passCount+1; self.status='Pass input sent toward '..teammate.p.Name..'; recipient unverified'
+                        else self.status='Pass input failed: '..tostring(ok and why or sent) end
+                    end
+                end
+            end
+        end
+        if now-self.displayAt>=0.35 then
+            self.displayAt=now
+            passDisplay:Set(self.status..' | Inputs: '..self.passCount); hitDisplay:Set(self.hitStatus)
+        end
+    end
+    section:CreateToggle({Name='Auto Pass Team (experimental)',Flag='V162_pass',CurrentValue=false,Callback=function(v) F.enabled=v==true; F.possessedAt=nil; F.attempted=false end})
+    section:CreateSlider({Name='Possession confirmation (ms)',Flag='V162_passDelay',Range={100,500},Increment=20,CurrentValue=180,Callback=function(v) F.passDelay=v/1000 end})
+    visualSection:CreateToggle({Name='Ball Hitbox Expander (local size)',Flag='V162_expand',CurrentValue=false,Callback=function(v) F.expand=v==true; if not F.expand then F:restore() end end})
+    visualSection:CreateSlider({Name='Ball size (%)',Flag='V162_scale',Range={100,250},Increment=10,CurrentValue=150,Callback=function(v) F.scale=v/100 end})
+    visualSection:CreateButton({Name='Restore original ball size',Callback=function() F.expand=false; F:restore(); F.hitStatus='Restored' end})
+end
+
 boot.stage = 'Restore menu preferences' 
 MenuState:readProfileStore()
 MenuState:rebuildControlKeys()
 local function cleanup()
     if not S.alive then return end
-    S.alive=false; cfg.enabled=false; Dive:clear(); stopMove(); releaseDive(); releasePointer(); destroyESP(); clearExtraVisuals()
+    Distribution:restore(); S.alive=false; cfg.enabled=false; Dive:clear(); stopMove(); releaseDive(); releasePointer(); destroyESP(); clearExtraVisuals()
     pcall(function() RunService:UnbindFromRenderStep(MOVE_BIND) end)
     for _,connection in ipairs(S.connections) do pcall(function() connection:Disconnect() end) end
     S.connections={}; S.candidates={}; S.history={}
     if env[KEY]==cleanup then env[KEY]=nil end
+    if UI.native and not UI.native.unloaded then pcall(function() UI.native:Unload() end) end
 end
 env[KEY]=cleanup
 boot.cleanup=cleanup
+recovery:CreateButton({Name='Unload Script Hub',Callback=cleanup})
+boot.stage='Build Rayfield Gen2 controls'
+UI:Flush()
 boot.stage='Connect runtime'
 if type(UI.OnCleanup)=='function' then UI:OnCleanup(cleanup) end
-bind(Workspace.DescendantAdded,function(p) if S.alive then consider(p) end end)
+bind(Workspace.DescendantAdded,function(p) if S.alive then consider(p); if S.candidates[p] then S.lastSearch=-math.huge end end end)
 bind(Workspace.DescendantRemoving,function(p) S.candidates[p]=nil; if p==S.ball then resetTracking() end end)
 bind(player.CharacterRemoving,function()
-    S.resumePending=MenuState.requested; MenuState:suspend('Character changed'); S.goal=nil; resetTracking(); stopMove(); releaseDive(); releasePointer(); clearExtraVisuals(); syncToggle()
+    Distribution:restore(); Distribution.possessedAt=nil; Distribution.attempted=false; S.resumePending=MenuState.requested; MenuState:suspend('Character changed'); S.goal=nil; resetTracking(); stopMove(); releaseDive(); releasePointer(); clearExtraVisuals(); syncToggle()
     X.autoGoalPending=cfg.autoPosition; X.goalStatus='Waiting for new character'; X.trajectory={}; X.activeShot=nil; X.lastRoot=nil; X.stuckSince=nil; clearPredictor(); P.direction:reset(nil); D.button=nil; D.lastScan=0; Dive:clear()
     S.status='Character changed'
 end)
@@ -4532,6 +4707,8 @@ RunService:BindToRenderStep(MOVE_BIND,Enum.RenderPriority.Character.Value+1,func
 end)
 bind(RunService.Heartbeat,function(dt)
     if not S.alive then return end
+    if UI.native and UI.native.unloaded then cleanup(); return end
+    local passOk,passError=pcall(Distribution.step,Distribution,os.clock()); if not passOk then Distribution.enabled=false; Distribution.expand=false; Distribution:restore(); log('ERROR','Distribution: '..tostring(passError)) end
     if Dive.active then local ok,err=pcall(Dive.observe,Dive,os.clock()); if not ok then Dive:finishObservation('Observation error'); Dive.effect='Observation error'; log('ERROR',err) end end
     if dt>0 then S.fps=S.fps==0 and 1/dt or S.fps*0.9+(1/dt)*0.1 end
     elapsed=elapsed+dt; reportElapsed=reportElapsed+dt; scanElapsed=scanElapsed+dt; extraElapsed=extraElapsed+dt
@@ -4542,12 +4719,8 @@ bind(RunService.Heartbeat,function(dt)
         local c,d=pcall(autoGoalTick,now); if not c then X.goalStatus='Goal scanner error'; log('ERROR',d); X.lastGoalRefresh=now end
         local m,n=pcall(MenuState.reconcile,MenuState,now); if not m then log('ERROR',n) end
     end
-    if cfg.ballHitbox or cfg.goalVisual or cfg.reachVisual or cfg.pathVisual or next(X.visuals) then
-        local a,b=pcall(updateExtraVisuals,os.clock()); if not a then X.frameErrors=X.frameErrors+1; clearExtraVisuals(); log('ERROR',b) end
-    end
-    if (cfg.enabled or cfg.ballESP or cfg.ballHitbox) and scanElapsed>=8 then scanElapsed=0; pcall(rebuild) end
     if cfg.enabled and elapsed>=cfg.interval then
-        elapsed=0; local now=os.clock(); S.ticks=S.ticks+1
+        elapsed=elapsed%math.max(cfg.interval,0.001); local now=os.clock(); S.ticks=S.ticks+1
         local good,err=pcall(tick,now)
         if good then
             if now>=S.retryAt then S.consecutive=0 end
@@ -4561,6 +4734,10 @@ bind(RunService.Heartbeat,function(dt)
         elapsed=0
         Dive.audit.lastGate='Engine paused: '..tostring(MenuState.reason)
     end
+    if cfg.ballHitbox or cfg.goalVisual or cfg.reachVisual or cfg.pathVisual or next(X.visuals) then
+        local a,b=pcall(updateExtraVisuals,os.clock()); if not a then X.frameErrors=X.frameErrors+1; clearExtraVisuals(); log('ERROR',b) end
+    end
+    if (cfg.enabled or cfg.ballESP or cfg.ballHitbox) and scanElapsed>=8 then scanElapsed=0; pcall(rebuild) end
     if reportElapsed>=0.35 then
         reportElapsed=0
         pcall(function()
@@ -4585,10 +4762,10 @@ bind(RunService.Heartbeat,function(dt)
         end)
     end
 end)
-log('INFO','Engine V15 initialized: high-ball jump planning and goalkeeper recovery')
+log('INFO','Engine V16.2 initialized: patient interception and experimental distribution')
 boot.stage='Ready'
 boot.ready=true
-notify('Script Hub','Auto Jump and Auto Rush enabled. Forward Q is experimental; hitbox is visual.')
+notify('Script Hub','Rayfield Gen2 | GK V16.2. Patient precision, experimental passing and local hitbox; live compatibility unverified.')
 
 end
 local function reportError(err)
